@@ -12,8 +12,11 @@ import pytesseract
 from google import genai
 from google.genai import types
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
-from PySide6.QtGui import QFont, QImage, QPixmap, QShortcut, QKeySequence
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl, QRect
+from PySide6.QtGui import (
+    QFont, QImage, QPixmap, QShortcut, QKeySequence, QPainter, QColor,
+    QLinearGradient, QPainterPath,
+)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QTextEdit, QFrame,
@@ -215,68 +218,123 @@ def compact_screen() -> bool:
     return size.width() == COMPACT_WIDTH and size.height() == COMPACT_HEIGHT
 
 
+class HeroHeader(QWidget):
+    """Banner that always shows both artworks, at any window width.
+
+    The background image is very wide, so a normal crop would cut off both
+    sides. The left and right artworks are drawn separately and anchored to
+    the edges, with the centre of the image stretched between them.
+    """
+
+    # Source regions as fractions of the image: (x, width).
+    LEFT_PART = (0.0, 0.235)
+    RIGHT_PART = (0.735, 0.265)
+    CENTRE_PART = (0.30, 0.40)
+
+    def __init__(self, pixmap):
+        super().__init__()
+        self.pixmap = pixmap
+
+    def source_rect(self, part):
+        x, w = part
+        return QRect(round(x * self.pixmap.width()), 0,
+                     round(w * self.pixmap.width()), self.pixmap.height())
+
+    def art_width(self, part):
+        source = self.source_rect(part)
+        return round(self.height() * source.width() / source.height())
+
+    def faded_art(self, part, fade_right):
+        source = self.source_rect(part)
+        ratio = self.devicePixelRatioF()
+        width, height = self.art_width(part), self.height()
+        art = QPixmap(round(width * ratio), round(height * ratio))
+        art.setDevicePixelRatio(ratio)
+        art.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(art)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(QRect(0, 0, width, height), self.pixmap, source)
+        # Soften the inner edge so it blends into the centre.
+        start, end = (width * 0.72, width) if fade_right else (width * 0.28, 0)
+        fade = QLinearGradient(start, 0, end, 0)
+        fade.setColorAt(0, QColor(0, 0, 0, 255))
+        fade.setColorAt(1, QColor(0, 0, 0, 0))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.fillRect(QRect(0, 0, width, height), fade)
+        painter.end()
+        return art
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addRoundedRect(self.rect(), 16, 16)
+        painter.setClipPath(clip)
+        painter.drawPixmap(self.rect(), self.pixmap, self.source_rect(self.CENTRE_PART))
+        painter.drawPixmap(0, 0, self.faded_art(self.LEFT_PART, True))
+        painter.drawPixmap(self.width() - self.art_width(self.RIGHT_PART), 0,
+                           self.faded_art(self.RIGHT_PART, False))
+
+
 class AIVisionAssistant(QWidget):
     FONT_FAMILY = "'Segoe UI', 'DejaVu Sans', 'Noto Sans', sans-serif"
 
-    LIGHT_STYLE = """
-        QWidget { background: #F3F6FB; color: #14243A; font-family: %(font)s; font-size: 15px; }
-        QFrame#panel { background: #FFFFFF; border: 1px solid #DCE5F0; border-radius: 16px; }
+    # Dark glass: the background stays visible through the panels.
+    DARK_STYLE = """
+        QWidget { color: #F3F8FF; font-family: %(font)s; font-size: 15px; }
+        QDialog, QMessageBox, QFileDialog { background: #0C1830; }
+        QFrame#panel { background: rgba(5, 14, 38, 150); border: 1px solid rgba(90, 175, 255, 120); border-radius: 18px; }
         QLabel { background: transparent; }
-        QLabel#appTitle { color: #123E70; font-size: 26px; font-weight: 800; }
-        QLabel#subTitle { color: #50647C; font-size: 13px; }
-        QLabel#section { color: #153F70; font-size: 17px; font-weight: 700; }
-        QLabel#status { color: #244D73; font-weight: 600; background: #EAF2FB;
+        QLabel#appTitle { color: #FFFFFF; font-size: 40px; font-weight: 800; }
+        QLabel#subTitle { color: #CFE6FF; font-size: 14px; }
+        QLabel#section { color: #7CCBFF; font-size: 17px; font-weight: 700; }
+        QLabel#status { color: #E3F2FF; font-weight: 600; background: rgba(30, 100, 190, 120);
             border-radius: 10px; padding: 7px 10px; }
-        QLabel#preview { background: #10243B; color: #FFFFFF; border-radius: 12px; }
-        QPushButton { background: #E5EDF7; color: #14375B; border: 2px solid #C7D8EA;
+        QLabel#preview { background: rgba(2, 8, 24, 175); color: #FFFFFF;
+            border: 1px dashed rgba(124, 203, 255, 150); border-radius: 14px; }
+        QPushButton { background: rgba(35, 70, 120, 210); color: #FFFFFF; border: 2px solid rgba(110, 170, 235, 150);
             border-radius: 13px; padding: 10px; min-height: 44px; font-size: 15px; font-weight: 700; }
-        QPushButton:hover { background: #D5E6F7; border-color: #377EBB; }
-        QPushButton:pressed { background: #BFD8F0; }
-        QPushButton:focus { border-color: #F5A623; }
-        QPushButton#modeButton { background: #1765A5; color: white; border: 2px solid #1765A5;
-            min-height: 78px; font-size: 15px; }
-        QPushButton#modeButton:hover { background: #0D4F88; }
-        QPushButton#primary { background: #0E5795; color: white; border-color: #0E5795; }
-        QPushButton#primary:hover { background: #0A4678; }
-        QPushButton:disabled { background: #E4E8ED; color: #8995A3; border-color: #D5DCE4; }
-        QTextEdit { background: #FFFFFF; color: #14243A; border: 2px solid #D4DFEB;
+        QPushButton#themeButton { min-height: 28px; padding: 3px 8px; border-radius: 11px; font-size: 13px; }
+        QPushButton:hover { background: rgba(50, 100, 170, 235); border-color: #7CCBFF; }
+        QPushButton:pressed { background: #1B4C86; }
+        QPushButton#modeButton, QPushButton#primary { color: #FFFFFF; border: 2px solid #59B7FF;
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0B62C4, stop:1 #3B3FC4); }
+        QPushButton#modeButton { min-height: 70px; }
+        QPushButton#modeButton:hover, QPushButton#primary:hover {
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0F74E0, stop:1 #4E52DB); }
+        QPushButton:focus { border: 3px solid #FFC247; }
+        QPushButton:disabled { background: rgba(40, 52, 72, 190); color: #A3B0C2; border-color: #3D4D66; }
+        QTextEdit { background: rgba(3, 11, 30, 215); color: #FFFFFF; border: 2px solid rgba(110, 170, 235, 130);
             border-radius: 11px; padding: 10px; font-size: 16px; }
-        QProgressBar { background: #E2EAF3; border: none; border-radius: 4px; min-height: 7px; max-height: 7px; }
-        QProgressBar::chunk { background: #1765A5; border-radius: 4px; }
+        QTextEdit:focus { border-color: #FFC247; }
+        QProgressBar { background: rgba(60, 90, 130, 170); border: none; border-radius: 4px; min-height: 7px; max-height: 7px; }
+        QProgressBar::chunk { background: #5CC4FF; border-radius: 4px; }
     """
 
-    DARK_STYLE = """
-        QWidget { background: #101A29; color: #F3F7FC; font-family: %(font)s; font-size: 15px; }
-        QFrame#panel { background: #1B2A3D; border: 1px solid #344B66; border-radius: 16px; }
-        QLabel { background: transparent; }
-        QLabel#appTitle { color: #B8D9FF; font-size: 26px; font-weight: 800; }
-        QLabel#subTitle { color: #C0CDDC; font-size: 13px; }
-        QLabel#section { color: #D5E8FF; font-size: 17px; font-weight: 700; }
-        QLabel#status { color: #C3D9F0; font-weight: 600; background: #142236;
-            border-radius: 10px; padding: 7px 10px; }
-        QLabel#preview { background: #07111E; color: #FFFFFF; border-radius: 12px; }
-        QPushButton { background: #2B4059; color: #FFFFFF; border: 2px solid #49627E;
-            border-radius: 13px; padding: 10px; min-height: 44px; font-size: 15px; font-weight: 700; }
-        QPushButton:hover { background: #385675; }
-        QPushButton:focus { border-color: #F5A623; }
-        QPushButton#modeButton { background: #1765A5; color: white; border: 2px solid #3987C7;
-            min-height: 78px; font-size: 15px; }
-        QPushButton#modeButton:hover { background: #1E78C2; }
-        QPushButton#primary { background: #1765A5; color: white; border-color: #3987C7; }
-        QPushButton:disabled { background: #283546; color: #8190A1; border-color: #34465B; }
-        QTextEdit { background: #142236; color: #F3F7FC; border: 2px solid #49627E;
-            border-radius: 11px; padding: 10px; font-size: 16px; }
-        QProgressBar { background: #34465B; border: none; border-radius: 4px; min-height: 7px; max-height: 7px; }
-        QProgressBar::chunk { background: #69B6F4; border-radius: 4px; }
+    # Frosted light glass, applied on top of the dark rules.
+    LIGHT_STYLE = DARK_STYLE + """
+        QWidget { color: #0F2342; }
+        QDialog, QMessageBox, QFileDialog { background: #F3F7FD; }
+        QFrame#panel { background: rgba(240, 247, 255, 205); border-color: #FFFFFF; }
+        QLabel#section { color: #0B4B8C; }
+        QLabel#status { color: #0F3A66; background: rgba(255, 255, 255, 220); }
+        QPushButton { background: rgba(255, 255, 255, 225); color: #0F3157; border-color: #9DC0E3; }
+        QPushButton:hover { background: #E1F0FF; border-color: #2878C0; }
+        QPushButton:pressed { background: #C8E2FA; }
+        QPushButton#modeButton, QPushButton#primary { color: #FFFFFF; }
+        QPushButton:focus { border: 3px solid #B86E00; }
+        QPushButton:disabled { background: rgba(225, 231, 240, 220); color: #5F6C7D; border-color: #C5CFDC; }
+        QTextEdit { background: rgba(255, 255, 255, 235); color: #0F2342; border-color: #AFCBE6; }
     """
 
     # Extra rules appended on small (800x480) touch screens.
     COMPACT_STYLE = """
-        QLabel#appTitle { font-size: 19px; }
+        QLabel#appTitle { font-size: 22px; }
         QLabel#section { font-size: 14px; }
         QLabel#status { font-size: 13px; padding: 4px 8px; }
         QPushButton { min-height: 34px; padding: 4px; font-size: 13px; border-radius: 10px; }
-        QPushButton#modeButton { min-height: 62px; font-size: 13px; }
+        QPushButton#modeButton { min-height: 48px; font-size: 13px; }
         QTextEdit { font-size: 14px; padding: 6px; }
         QFrame#panel { border-radius: 12px; }
     """
@@ -284,7 +342,8 @@ class AIVisionAssistant(QWidget):
     def __init__(self):
         super().__init__()
         self.compact = compact_screen()
-        self.dark = False
+        self.dark = True
+        self._narrow_layout = None
 
         self.camera = None
         self.camera_running = False
@@ -306,14 +365,21 @@ class AIVisionAssistant(QWidget):
         self.audio_output.setVolume(0.9)
         self.player.playbackStateChanged.connect(self.playback_state_changed)
 
-        self.setWindowTitle("AI Vision Assistant")
+        self.setWindowTitle("VISTA")
         if self.compact:
             self.setFixedSize(COMPACT_WIDTH, COMPACT_HEIGHT)
         else:
             self.resize(1100, 740)
-            self.setMinimumSize(850, 600)
+            self.setMinimumSize(780, 600)
+
+        self.background_pixmap = QPixmap(
+            str(Path(__file__).resolve().with_name("VISTA_app_background.png"))
+        )
+        if self.background_pixmap.isNull():
+            raise FileNotFoundError("Could not load the VISTA background image.")
 
         self.build_ui()
+        self.update_responsive_layout()
         self.apply_theme()
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.ask_gemini)
         QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
@@ -353,28 +419,60 @@ class AIVisionAssistant(QWidget):
         outer.setContentsMargins(*((8, 6, 8, 6) if c else (14, 12, 14, 12)))
         outer.setSpacing(6 if c else 10)
 
-        # ---- Header ----
-        header = QHBoxLayout()
-        titles = QVBoxLayout()
-        titles.setSpacing(1)
-        title = QLabel("AI Vision Assistant")
-        title.setObjectName("appTitle")
-        titles.addWidget(title)
-        if not c:
-            subtitle = QLabel("Your intelligent accessibility companion")
-            subtitle.setObjectName("subTitle")
-            titles.addWidget(subtitle)
-        header.addLayout(titles)
-        header.addStretch()
+        # ---- Hero banner header ----
+        self.hero = HeroHeader(self.background_pixmap)
+        self.hero.setFixedHeight(76 if c else 180)
+        header = QVBoxLayout(self.hero)
+        header.setSpacing(0 if c else 2)
+
+        top = QHBoxLayout()
+        top.addStretch()
+        logo = QLabel()
+        logo.setAccessibleName("Polytech Monastir logo")
+        logo_pixmap = QPixmap(str(Path(__file__).resolve().with_name("logo.png")))
+        if not logo_pixmap.isNull():
+            logo.setPixmap(logo_pixmap.scaled(
+                36 if c else 56, 36 if c else 56,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
+            top.addWidget(logo)
         self.theme_button = QPushButton()
-        self.theme_button.setMaximumWidth(130 if c else 160)
+        self.theme_button.setObjectName("themeButton")
+        self.theme_button.setMaximumWidth(96 if c else 112)
         self.theme_button.clicked.connect(self.toggle_theme)
-        header.addWidget(self.theme_button)
-        outer.addLayout(header)
+        top.addWidget(self.theme_button)
+
+        # The title stays white in both themes because the banner is always dark.
+        title = QLabel("VISTA")
+        title.setObjectName("appTitle")
+        title.setStyleSheet("color: #FFFFFF;")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subtitle = None
+        if c:
+            row = QHBoxLayout()
+            row.addStretch()
+            row.addWidget(title)
+            row.addLayout(top, 1)
+            header.addLayout(row)
+        else:
+            header.addLayout(top)
+            header.addStretch()
+            header.addWidget(title)
+            subtitle = QLabel("Intelligent Vision & Accessibility Assistant")
+            subtitle.setObjectName("subTitle")
+            subtitle.setStyleSheet("color: #CFE6FF;")
+            subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            subtitle.setWordWrap(True)
+            header.addWidget(subtitle)
+            header.addStretch()
+            self.subtitle = subtitle
+        outer.addWidget(self.hero)
 
         # ---- Body: camera/image on the left, response on the right ----
         body = QHBoxLayout()
         body.setSpacing(8 if c else 12)
+        self.body_layout = body
         outer.addLayout(body, 1)
 
         # Left panel: visual input
@@ -384,20 +482,17 @@ class AIVisionAssistant(QWidget):
         self.preview = QLabel("Camera is off\nStart the camera or open an image")
         self.preview.setObjectName("preview")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(*((300, 200) if c else (420, 300)))
+        self.preview.setMinimumSize(*((300, 150) if c else (420, 180)))
         self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         left.addWidget(self.preview, 1)
 
-        self.read_button = self.mode_button("📖\nREAD TEXT", "Read text from the camera or image")
         self.describe_button = self.mode_button("👁\nDESCRIBE", "Describe the scene or image")
         self.document_button = self.mode_button("📄\nOPEN IMAGE", "Open an image file")
-        self.read_button.clicked.connect(self.start_read_text)
         self.describe_button.clicked.connect(self.describe_scene)
         self.document_button.clicked.connect(self.open_image)
 
         modes = QHBoxLayout()
         modes.setSpacing(6 if c else 10)
-        modes.addWidget(self.read_button)
         modes.addWidget(self.describe_button)
         modes.addWidget(self.document_button)
         left.addLayout(modes)
@@ -409,9 +504,10 @@ class AIVisionAssistant(QWidget):
 
         # Right panel: question and response
         right_panel, right = self.panel(c)
+        self.right_panel = right_panel
         right.addWidget(self.section_label("Assistant response"))
 
-        self.status = QLabel("Ready. Choose Read Text, Describe, or type a question.")
+        self.status = QLabel("Ready. Choose Describe, open an image, or type a question.")
         self.status.setObjectName("status")
         self.status.setWordWrap(True)
         right.addWidget(self.status)
@@ -458,11 +554,13 @@ class AIVisionAssistant(QWidget):
         body.addWidget(right_panel, 2)
 
         # ---- Footer hint (hidden on small screens to save space) ----
+        self.footer_hint = None
         if not c:
             hint = QLabel("Camera + OCR  •  Gemini AI  •  Offline Piper voice output")
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            hint.setObjectName("subTitle")
+            hint.setObjectName("footer")
             outer.addWidget(hint)
+            self.footer_hint = hint
 
         for button in self.findChildren(QPushButton):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -472,7 +570,10 @@ class AIVisionAssistant(QWidget):
         style = (self.DARK_STYLE if self.dark else self.LIGHT_STYLE) % {"font": self.FONT_FAMILY}
         if self.compact:
             style += self.COMPACT_STYLE
+        style += "QLabel#footer { color: %s; font-size: 13px; }" % (
+            "#CFE6FF" if self.dark else "#FFFFFF")
         self.setStyleSheet(style)
+        self.update()
         self.theme_button.setText("☀  Light" if self.dark else "☾  Dark")
 
     def toggle_theme(self):
@@ -535,6 +636,50 @@ class AIVisionAssistant(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.refresh_preview()
+        self.update_responsive_layout()
+        self.update_hero_margins()
+
+    def update_responsive_layout(self):
+        narrow = not self.compact and self.width() < 1050
+        if narrow == self._narrow_layout:
+            return
+        self._narrow_layout = narrow
+        self.body_layout.setStretch(0, 1 if narrow else 3)
+        self.body_layout.setStretch(1, 1 if narrow else 2)
+        self.preview.setMinimumSize(
+            300 if narrow or self.compact else 420,
+            150 if self.compact else 180,
+        )
+        self.right_panel.setMinimumWidth(300 if narrow or self.compact else 340)
+        if self.footer_hint is not None:
+            self.footer_hint.setVisible(not narrow)
+
+    def update_hero_margins(self):
+        # Keep the title and buttons from covering the face and the AI artwork.
+        hero = getattr(self, "hero", None)
+        if hero is None:
+            return
+        side = round(hero.art_width(hero.RIGHT_PART) * 0.80)
+        if self.compact:
+            hero.layout().setContentsMargins(side, 4, 8, 4)
+        else:
+            hero.layout().setContentsMargins(side, 8, side, 8)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_hero_margins()
+
+    def paintEvent(self, event):
+        # Full-window background: the calm centre of the image, never distorted.
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        image = self.background_pixmap
+        scale = max(self.width() / image.width(), self.height() / image.height())
+        w, h = round(self.width() / scale), round(self.height() / scale)
+        source = QRect((image.width() - w) // 2, (image.height() - h) // 2, w, h)
+        painter.drawPixmap(self.rect(), image, source)
+        if not self.dark:
+            painter.fillRect(self.rect(), QColor(255, 255, 255, 35))
 
     def open_image(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -558,7 +703,7 @@ class AIVisionAssistant(QWidget):
             self.stop_camera()
         self.preview_pixmap = pixmap
         self.refresh_preview()
-        self.say_status("Image loaded. Choose Read Text or Describe.")
+        self.say_status("Image loaded. Choose Describe.")
 
     def start_read_text(self):
         if self.ocr_worker is not None and self.ocr_worker.isRunning():
@@ -721,7 +866,6 @@ class AIVisionAssistant(QWidget):
         if message:
             self.say_status(message)
         self.progress.setVisible(busy)
-        self.read_button.setEnabled(not busy)
         self.describe_button.setEnabled(not busy)
         self.document_button.setEnabled(not busy)
         self.ask_button.setEnabled(not busy)
