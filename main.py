@@ -1,5 +1,7 @@
+import importlib.util
 import os
 import re
+import shutil
 import sys
 import time
 import tempfile
@@ -27,18 +29,31 @@ from PySide6.QtWidgets import (
 
 # ----------------------------- CONFIGURATION -----------------------------
 
+APP_DIR = Path(__file__).resolve().parent
+
 API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 PIPER_MODEL = os.getenv("PIPER_MODEL", "en_US-lessac-medium").strip()
 PIPER_LENGTH_SCALE = os.getenv("PIPER_LENGTH_SCALE", "0.95").strip()
+ESPEAK_VOICE = os.getenv("ESPEAK_VOICE", "en").strip()
 TESSERACT_LANG = os.getenv("TESSERACT_LANG", "eng+fra").strip()
 CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
 COMPACT_WIDTH, COMPACT_HEIGHT = 800, 480
+# Set LOGOUT_SESSION=1 to also end the Raspberry Pi desktop session on logout.
+LOGOUT_SESSION = os.getenv("LOGOUT_SESSION", "0").strip() == "1"
 
 if os.getenv("TESSERACT_CMD"):
     pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
 
 client = genai.Client(api_key=API_KEY) if API_KEY else None
+
+SPEECH_SETUP_HELP = (
+    "To fix speech on the Raspberry Pi, run these commands in the project folder:\n"
+    "  python3 -m pip install --break-system-packages piper-tts\n"
+    "  python3 -m piper.download_voices en_US-lessac-medium\n"
+    "  sudo apt install -y espeak-ng alsa-utils   (backup voice)\n"
+    "Then restart the application."
+)
 
 
 def clean_text_for_speech(text: str) -> str:
@@ -62,6 +77,64 @@ def image_mime_type(path: str) -> str:
         ".png": "image/png", ".webp": "image/webp",
         ".bmp": "image/bmp",
     }.get(Path(path).suffix.lower(), "image/jpeg")
+
+
+def find_piper_command():
+    """Return the command that starts Piper, or None if Piper is not installed.
+
+    The app may be started with /usr/bin/python3 while Piper lives in a virtual
+    environment (or the other way round), so several places are checked.
+    """
+    # 1. A piper executable next to the running Python, in a project venv, or in ~/.local/bin
+    executables = [
+        Path(sys.executable).parent / "piper",
+        APP_DIR / ".venv" / "bin" / "piper",
+        APP_DIR / "venv" / "bin" / "piper",
+        Path.home() / ".local" / "bin" / "piper",
+    ]
+    for exe in executables:
+        if exe.is_file() and os.access(exe, os.X_OK):
+            return [str(exe)]
+    # 2. A piper executable on PATH
+    on_path = shutil.which("piper")
+    if on_path:
+        return [on_path]
+    # 3. The piper module inside the Python that runs this app
+    if importlib.util.find_spec("piper") is not None:
+        return [sys.executable, "-m", "piper"]
+    # 4. The piper module inside a project virtual environment
+    for python in (APP_DIR / ".venv" / "bin" / "python", APP_DIR / "venv" / "bin" / "python"):
+        if python.is_file():
+            try:
+                probe = subprocess.run(
+                    [str(python), "-c", "import piper"],
+                    capture_output=True, timeout=30, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if probe.returncode == 0:
+                return [str(python), "-m", "piper"]
+    return None
+
+
+def find_voice_model():
+    """Return the path of the Piper .onnx voice file, or None."""
+    raw = Path(PIPER_MODEL).expanduser()
+    if raw.is_file():
+        return raw
+    file_name = raw.name if raw.suffix == ".onnx" else raw.name + ".onnx"
+    folders = [
+        APP_DIR, APP_DIR / "voices", APP_DIR / "models", APP_DIR / "piper",
+        Path.cwd(), Path.home(), Path.home() / "piper", Path.home() / "voices",
+        Path.home() / ".local" / "share" / "piper",
+    ]
+    if raw.parent != Path("."):
+        folders.insert(0, raw.parent)
+    for folder in folders:
+        candidate = folder / file_name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 # ----------------------------- BACKEND WORKERS ----------------------------
@@ -107,6 +180,7 @@ class GeminiWorker(QThread):
                 temporary = any(token in upper for token in (
                     "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
                     "500", "INTERNAL", "504", "DEADLINE_EXCEEDED",
+                    "TIMED OUT", "TIMEOUT", "CONNECTION",
                 ))
                 if temporary and attempt < 2:
                     delay = 2 ** (attempt + 1)
@@ -169,6 +243,8 @@ class OCRWorker(QThread):
 
 
 class PiperWorker(QThread):
+    """Text to speech: Piper first, espeak-ng as an automatic backup."""
+
     audio_ready = Signal(str)
     error_occurred = Signal(str)
     status_changed = Signal(str)
@@ -178,30 +254,98 @@ class PiperWorker(QThread):
         self.text = text
         self.output_path = output_path
 
+    def wav_is_valid(self):
+        return os.path.isfile(self.output_path) and os.path.getsize(self.output_path) > 44
+
+    def run_piper(self, command, model, text):
+        """Return (success, error message)."""
+        config = Path(str(model) + ".json")
+        if not config.is_file():
+            return False, (
+                f"The voice config file is missing: {config}\n"
+                "Download the voice again so that both the .onnx and .onnx.json files exist."
+            )
+        full_command = command + [
+            "--model", str(model),
+            "--output_file", self.output_path,
+            "--length_scale", PIPER_LENGTH_SCALE,
+        ]
+        try:
+            result = subprocess.run(
+                full_command, input=text, capture_output=True,
+                text=True, timeout=300, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "Piper took too long to generate the audio."
+        except OSError as exc:
+            return False, f"Piper could not be started: {exc}"
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "Unknown Piper error").strip()
+            return False, "Piper failed:\n" + details[-600:]
+        if not self.wav_is_valid():
+            return False, "Piper did not create a valid WAV file."
+        return True, ""
+
+    def run_espeak(self, espeak, text):
+        """Return (success, error message)."""
+        try:
+            result = subprocess.run(
+                [espeak, "-v", ESPEAK_VOICE, "-s", "155", "-w", self.output_path],
+                input=text, capture_output=True, text=True, timeout=120, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "espeak-ng took too long to generate the audio."
+        except OSError as exc:
+            return False, f"espeak-ng could not be started: {exc}"
+        if result.returncode != 0:
+            details = (result.stderr or result.stdout or "Unknown espeak-ng error").strip()
+            return False, "espeak-ng failed:\n" + details[-300:]
+        if not self.wav_is_valid():
+            return False, "espeak-ng did not create a valid WAV file."
+        return True, ""
+
     def run(self):
         try:
             self.status_changed.emit("Generating speech with Piper...")
-            command = [
-                sys.executable, "-m", "piper",
-                "--model", PIPER_MODEL,
-                "--output_file", self.output_path,
-                "--length_scale", PIPER_LENGTH_SCALE,
-            ]
-            result = subprocess.run(
-                command, input=self.text, capture_output=True,
-                text=True, timeout=180, check=False,
-            )
-            if result.returncode != 0:
-                details = (result.stderr or result.stdout or "Unknown Piper error").strip()
-                raise RuntimeError(
-                    "Piper could not generate speech. Verify piper-tts and the voice model.\n"
-                    + details
+            # Piper treats every line as a separate sentence; keep it as one text.
+            text = re.sub(r"\s*\n\s*", " ", self.text).strip()
+            if not text:
+                raise RuntimeError("There is no text to read.")
+
+            problems = []
+            command = find_piper_command()
+            model = find_voice_model()
+
+            if command is None:
+                problems.append(
+                    "Piper is not installed for the Python that runs this app "
+                    f"({sys.executable})."
                 )
-            if not os.path.isfile(self.output_path) or os.path.getsize(self.output_path) < 44:
-                raise RuntimeError("Piper did not create a valid WAV file.")
-            self.audio_ready.emit(self.output_path)
-        except subprocess.TimeoutExpired:
-            self.error_occurred.emit("Piper took too long to generate the audio.")
+            elif model is None:
+                problems.append(
+                    f"The Piper voice '{PIPER_MODEL}' was not found. Put the .onnx and "
+                    ".onnx.json files next to main.py or set PIPER_MODEL to the full path."
+                )
+            else:
+                ok, error = self.run_piper(command, model, text)
+                if ok:
+                    self.audio_ready.emit(self.output_path)
+                    return
+                problems.append(error)
+
+            # Backup voice so the app can still speak.
+            espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+            if espeak:
+                self.status_changed.emit("Piper unavailable. Using the backup voice...")
+                ok, error = self.run_espeak(espeak, text)
+                if ok:
+                    self.audio_ready.emit(self.output_path)
+                    return
+                problems.append(error)
+            else:
+                problems.append("No backup voice (espeak-ng) is installed.")
+
+            raise RuntimeError("\n".join(problems) + "\n\n" + SPEECH_SETUP_HELP)
         except Exception as exc:
             self.error_occurred.emit(str(exc))
 
@@ -296,6 +440,10 @@ class AIVisionAssistant(QWidget):
         QPushButton { background: rgba(35, 70, 120, 210); color: #FFFFFF; border: 2px solid rgba(110, 170, 235, 150);
             border-radius: 13px; padding: 10px; min-height: 44px; font-size: 15px; font-weight: 700; }
         QPushButton#themeButton { min-height: 28px; padding: 3px 8px; border-radius: 11px; font-size: 13px; }
+        QPushButton#logoutButton { min-height: 28px; padding: 3px 8px; border-radius: 11px; font-size: 13px;
+            background: rgba(170, 40, 50, 220); border: 2px solid rgba(255, 130, 140, 170); color: #FFFFFF; }
+        QPushButton#logoutButton:hover { background: rgba(205, 55, 68, 240); border-color: #FFB3BA; }
+        QPushButton#logoutButton:pressed { background: #8E1F2A; }
         QPushButton:hover { background: rgba(50, 100, 170, 235); border-color: #7CCBFF; }
         QPushButton:pressed { background: #1B4C86; }
         QPushButton#modeButton, QPushButton#primary { color: #FFFFFF; border: 2px solid #59B7FF;
@@ -323,6 +471,9 @@ class AIVisionAssistant(QWidget):
         QPushButton:hover { background: #E1F0FF; border-color: #2878C0; }
         QPushButton:pressed { background: #C8E2FA; }
         QPushButton#modeButton, QPushButton#primary { color: #FFFFFF; }
+        QPushButton#logoutButton { background: rgba(190, 45, 58, 235); color: #FFFFFF; border-color: #E8828C; }
+        QPushButton#logoutButton:hover { background: #D63A4A; border-color: #FFB3BA; }
+        QPushButton#logoutButton:pressed { background: #8E1F2A; }
         QPushButton:focus { border: 3px solid #B86E00; }
         QPushButton:disabled { background: rgba(225, 231, 240, 220); color: #5F6C7D; border-color: #C5CFDC; }
         QTextEdit { background: rgba(255, 255, 255, 235); color: #0F2342; border-color: #AFCBE6; }
@@ -335,6 +486,7 @@ class AIVisionAssistant(QWidget):
         QLabel#status { font-size: 13px; padding: 4px 8px; }
         QPushButton { min-height: 34px; padding: 4px; font-size: 13px; border-radius: 10px; }
         QPushButton#modeButton { min-height: 48px; font-size: 13px; }
+        QPushButton#themeButton, QPushButton#logoutButton { min-height: 28px; padding: 3px 6px; }
         QTextEdit { font-size: 14px; padding: 6px; }
         QFrame#panel { border-radius: 12px; }
     """
@@ -364,6 +516,12 @@ class AIVisionAssistant(QWidget):
         self.player.setAudioOutput(self.audio_output)
         self.audio_output.setVolume(0.9)
         self.player.playbackStateChanged.connect(self.playback_state_changed)
+        self.player.errorOccurred.connect(self.player_error)
+
+        # Backup playback with "aplay" if Qt Multimedia cannot play the WAV on the Pi.
+        self.aplay_process = None
+        self.aplay_timer = QTimer(self)
+        self.aplay_timer.timeout.connect(self.check_aplay)
 
         self.setWindowTitle("VISTA")
         if self.compact:
@@ -373,7 +531,7 @@ class AIVisionAssistant(QWidget):
             self.setMinimumSize(780, 600)
 
         self.background_pixmap = QPixmap(
-            str(Path(__file__).resolve().with_name("VISTA_app_background.png"))
+            str(APP_DIR / "VISTA_app_background.png")
         )
         if self.background_pixmap.isNull():
             raise FileNotFoundError("Could not load the VISTA background image.")
@@ -429,7 +587,7 @@ class AIVisionAssistant(QWidget):
         top.addStretch()
         logo = QLabel()
         logo.setAccessibleName("Polytech Monastir logo")
-        logo_pixmap = QPixmap(str(Path(__file__).resolve().with_name("logo.png")))
+        logo_pixmap = QPixmap(str(APP_DIR / "logo.png"))
         if not logo_pixmap.isNull():
             logo.setPixmap(logo_pixmap.scaled(
                 36 if c else 56, 36 if c else 56,
@@ -442,6 +600,14 @@ class AIVisionAssistant(QWidget):
         self.theme_button.setMaximumWidth(96 if c else 112)
         self.theme_button.clicked.connect(self.toggle_theme)
         top.addWidget(self.theme_button)
+
+        # Logout button: closes the app cleanly (useful in fullscreen on the Pi).
+        self.logout_button = QPushButton("⏻  Logout")
+        self.logout_button.setObjectName("logoutButton")
+        self.logout_button.setAccessibleName("Log out and close the application")
+        self.logout_button.setMaximumWidth(96 if c else 112)
+        self.logout_button.clicked.connect(self.logout)
+        top.addWidget(self.logout_button)
 
         # The title stays white in both themes because the banner is always dark.
         title = QLabel("VISTA")
@@ -582,6 +748,28 @@ class AIVisionAssistant(QWidget):
 
     def toggle_fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    # ----------------------------- LOGOUT -----------------------------
+
+    def logout(self):
+        answer = QMessageBox.question(
+            self, "Logout", "Close VISTA and log out?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.stop_audio()
+        # closeEvent releases the camera, deletes the temp audio, and refuses
+        # to close while Gemini / OCR / Piper is still running.
+        self.close()
+        if LOGOUT_SESSION and not self.isVisible():
+            try:
+                subprocess.Popen(
+                    ["loginctl", "terminate-user", os.environ.get("USER", "pi")]
+                )
+            except OSError:
+                pass
 
     # ----------------------------- CAMERA / IMAGE -----------------------------
 
@@ -797,13 +985,25 @@ class AIVisionAssistant(QWidget):
         if self.piper_worker is None or not self.piper_worker.isRunning():
             self.set_busy(False)
 
-    # ----------------------------- PIPER OUTPUT -----------------------------
+    # ----------------------------- SPEECH OUTPUT -----------------------------
 
     def show_result(self, text, status):
         self.answer.setPlainText(text)
         self.listen_button.setEnabled(bool(text.strip()))
         self.say_status(status)
         self.speak_answer()
+
+    def show_speech_error(self, message):
+        # The Gemini answer stays on screen; only the status explains the voice problem.
+        self.say_status("Speech failed. The written answer is still available.")
+        self.listen_button.setEnabled(bool(self.answer.toPlainText().strip()))
+        details = QMessageBox(self)
+        details.setIcon(QMessageBox.Icon.Warning)
+        details.setWindowTitle("Voice output problem")
+        details.setText("The answer could not be read aloud.")
+        details.setDetailedText(message)
+        details.setInformativeText(message.split("\n\n")[0][:300])
+        details.exec()
 
     def speak_answer(self):
         text = clean_text_for_speech(self.answer.toPlainText())
@@ -821,7 +1021,7 @@ class AIVisionAssistant(QWidget):
         self.set_busy(True, "Generating speech with Piper...")
         self.piper_worker = PiperWorker(text, path)
         self.piper_worker.audio_ready.connect(self.play_audio)
-        self.piper_worker.error_occurred.connect(self.show_error)
+        self.piper_worker.error_occurred.connect(self.show_speech_error)
         self.piper_worker.status_changed.connect(self.say_status)
         self.piper_worker.finished.connect(self.piper_finished)
         self.piper_worker.start()
@@ -832,6 +1032,38 @@ class AIVisionAssistant(QWidget):
         self.stop_button.setEnabled(True)
         self.say_status("Playing the response.")
 
+    def player_error(self, error, message):
+        # Qt Multimedia failed (common on a fresh Raspberry Pi): use aplay instead.
+        if self.current_audio_path and os.path.isfile(self.current_audio_path):
+            self.play_with_aplay(self.current_audio_path, message)
+
+    def play_with_aplay(self, path, reason=""):
+        if self.aplay_process is not None and self.aplay_process.poll() is None:
+            return
+        aplay = shutil.which("aplay")
+        if aplay is None:
+            self.say_status(
+                "Audio playback failed. Install it with: sudo apt install alsa-utils. " + reason
+            )
+            return
+        try:
+            self.aplay_process = subprocess.Popen(
+                [aplay, "-q", path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self.say_status(f"Audio playback failed: {exc}")
+            return
+        self.stop_button.setEnabled(True)
+        self.say_status("Playing the response.")
+        self.aplay_timer.start(400)
+
+    def check_aplay(self):
+        if self.aplay_process is None or self.aplay_process.poll() is not None:
+            self.aplay_timer.stop()
+            self.aplay_process = None
+            self.stop_button.setEnabled(False)
+
     def piper_finished(self):
         self.piper_worker = self._cleanup_worker(self.piper_worker)
         self.listen_button.setEnabled(bool(self.answer.toPlainText().strip()))
@@ -839,11 +1071,17 @@ class AIVisionAssistant(QWidget):
             self.set_busy(False)
 
     def playback_state_changed(self, state):
-        if state == QMediaPlayer.PlaybackState.StoppedState:
+        aplay_running = self.aplay_process is not None and self.aplay_process.poll() is None
+        if state == QMediaPlayer.PlaybackState.StoppedState and not aplay_running:
             self.stop_button.setEnabled(False)
 
     def stop_audio(self):
         self.player.stop()
+        self.aplay_timer.stop()
+        if self.aplay_process is not None:
+            if self.aplay_process.poll() is None:
+                self.aplay_process.terminate()
+            self.aplay_process = None
         self.stop_button.setEnabled(False)
 
     def delete_old_audio(self):
@@ -887,12 +1125,6 @@ class AIVisionAssistant(QWidget):
         self.say_status("Ready. Choose an action.")
 
     def closeEvent(self, event):
-        self.camera_timer.stop()
-        if self.camera is not None:
-            self.camera.release()
-            self.camera = None
-        self.player.stop()
-
         workers = [self.ocr_worker, self.gemini_worker, self.piper_worker]
         active = [worker for worker in workers if worker is not None and worker.isRunning()]
         if active:
@@ -902,6 +1134,11 @@ class AIVisionAssistant(QWidget):
             )
             event.ignore()
             return
+        self.camera_timer.stop()
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+        self.stop_audio()
         self.delete_old_audio()
         event.accept()
 
