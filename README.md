@@ -1,12 +1,24 @@
-# VISTA – Intelligent Vision & Accessibility Assistant
+<CodeBlock language="html" editable>
+<p align="center">
+  <img src="logo.png" width="110" alt="VISTA Logo">
+</p>
 
-\<p align="center">   \<img src="logo.png" width="110" alt="VISTA Logo"> \</p>
 
-\<h3 align="center">   An AI-powered vision and voice assistant combining Gemini Vision, OCR and neural Text-to-Speech. \</h3>
+<h3 align="center">
+  An AI-powered vision and voice assistant combining Gemini Vision, OCR and neural Text-to-Speech.
+</h3>
 
-\<p align="center">   \<img src="[https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white](https://img.shields.io/badge/Python-3.x-3776AB?logo=python\&logoColor=white)">   \<img src="[https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt&logoColor=white](https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt\&logoColor=white)">   \<img src="[https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=google](https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=google)">   \<img src="[https://img.shields.io/badge/OCR-Tesseract-7B61A8](https://img.shields.io/badge/OCR-Tesseract-7B61A8)">   \<img src="[https://img.shields.io/badge/TTS-Piper-8A2BE2](https://img.shields.io/badge/TTS-Piper-8A2BE2)">   \<img src="[https://img.shields.io/badge/Architecture-VITS-orange](https://img.shields.io/badge/Architecture-VITS-orange)">   \<img src="[https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey)"> \</p>
 
----
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.x-3776AB?logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt&logoColor=white" alt="PySide6">
+  <img src="https://img.shields.io/badge/AI-Google%20Gemini-4285F4?logo=google" alt="Gemini">
+  <img src="https://img.shields.io/badge/OCR-Tesseract-7B61A8" alt="Tesseract">
+  <img src="https://img.shields.io/badge/TTS-Piper-8A2BE2" alt="Piper">
+  <img src="https://img.shields.io/badge/Architecture-VITS-orange" alt="VITS">
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-lightgrey" alt="Platforms">
+</p>
+</CodeBlock>
 
 ## 1. Project Overview
 
