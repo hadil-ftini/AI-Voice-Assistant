@@ -1,7 +1,7 @@
 <CodeBlock language="html" editable>
 <p align="center">
   <img
-    src="https://raw.githubusercontent.com/hadil-ftini/AI-Voice-Assistant/main/logo.png"
+    src="https://raw.githubusercontent.com/hadil-ftini/AI-Voice-Assistant/main/VISTA_app_background.png"
     alt="VISTA Logo"
     width="150"
   >
